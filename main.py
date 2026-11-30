@@ -29,8 +29,9 @@ import asyncio
 import tempfile
 import textwrap
 import time
+import json
 
-APP_VERSION = "1.7.3"
+APP_VERSION = "1.7.9"
 
 
 def get_documents_dir() -> str:
@@ -118,10 +119,195 @@ def get_asset_path(relative_path):
         return p
     return os.path.join(os.path.abspath("."), relative_path)
 
-VOICE_MALE = "el-GR-NestorasNeural"
-VOICE_FEMALE = "el-GR-AthinaNeural"
-VOICE_EN_MALE = "en-GB-RyanNeural"
-VOICE_EN_FEMALE = "en-GB-SoniaNeural"
+# ─────────────────────── VOICE CONFIGURATION & CATALOG ─────────────────────────
+
+CONFIG_FILE = os.path.join(get_app_user_dir("Spyken"), "spyken.json")
+VOICES_CACHE_FILE = os.path.join(get_app_user_dir("Spyken"), "voices_cache.json")
+
+DEFAULT_CONFIG = {
+    "voice_male": "el-GR-NestorasNeural",
+    "voice_female": "el-GR-AthinaNeural",
+    "voice_en_male": "en-GB-RyanNeural",
+    "voice_en_female": "en-GB-SoniaNeural",
+}
+
+VOICE_MALE = DEFAULT_CONFIG["voice_male"]
+VOICE_FEMALE = DEFAULT_CONFIG["voice_female"]
+VOICE_EN_MALE = DEFAULT_CONFIG["voice_en_male"]
+VOICE_EN_FEMALE = DEFAULT_CONFIG["voice_en_female"]
+
+DEFAULT_MALE_VOICES = [
+    {"short_name": "el-GR-NestorasNeural", "display": "el-GR - Νέστορας (Ελληνικά)", "is_native_el": True},
+    {"short_name": "en-US-BrianMultilingualNeural", "display": "en-US - Brian (Multilingual)", "is_native_el": False},
+    {"short_name": "en-US-AndrewMultilingualNeural", "display": "en-US - Andrew (Multilingual)", "is_native_el": False},
+    {"short_name": "en-AU-WilliamMultilingualNeural", "display": "en-AU - William (Multilingual)", "is_native_el": False},
+    {"short_name": "fr-FR-RemyMultilingualNeural", "display": "fr-FR - Remy (Multilingual)", "is_native_el": False},
+    {"short_name": "it-IT-GiuseppeMultilingualNeural", "display": "it-IT - Giuseppe (Multilingual)", "is_native_el": False},
+    {"short_name": "ko-KR-HyunsuMultilingualNeural", "display": "ko-KR - Hyunsu (Multilingual)", "is_native_el": False},
+]
+
+DEFAULT_FEMALE_VOICES = [
+    {"short_name": "el-GR-AthinaNeural", "display": "el-GR - Αθηνά (Ελληνικά)", "is_native_el": True},
+    {"short_name": "en-US-EmmaMultilingualNeural", "display": "en-US - Emma (Multilingual)", "is_native_el": False},
+    {"short_name": "en-US-AvaMultilingualNeural", "display": "en-US - Ava (Multilingual)", "is_native_el": False},
+    {"short_name": "fr-FR-VivienneMultilingualNeural", "display": "fr-FR - Vivienne (Multilingual)", "is_native_el": False},
+    {"short_name": "pt-BR-ThalitaMultilingualNeural", "display": "pt-BR - Thalita (Multilingual)", "is_native_el": False},
+]
+
+def load_config() -> dict:
+    """Loads voice settings from spyken.json or initializes with defaults."""
+    global VOICE_MALE, VOICE_FEMALE, VOICE_EN_MALE, VOICE_EN_FEMALE
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        if os.path.isfile(CONFIG_FILE):
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                if isinstance(saved, dict):
+                    cfg.update(saved)
+    except Exception:
+        pass
+    VOICE_MALE = cfg.get("voice_male", DEFAULT_CONFIG["voice_male"])
+    VOICE_FEMALE = cfg.get("voice_female", DEFAULT_CONFIG["voice_female"])
+    VOICE_EN_MALE = cfg.get("voice_en_male", DEFAULT_CONFIG["voice_en_male"])
+    VOICE_EN_FEMALE = cfg.get("voice_en_female", DEFAULT_CONFIG["voice_en_female"])
+    return cfg
+
+def save_config(new_cfg: dict):
+    """Saves updated settings to spyken.json and refreshes global voice variables."""
+    global VOICE_MALE, VOICE_FEMALE, VOICE_EN_MALE, VOICE_EN_FEMALE
+    cfg = load_config()
+    cfg.update(new_cfg)
+    VOICE_MALE = cfg.get("voice_male", DEFAULT_CONFIG["voice_male"])
+    VOICE_FEMALE = cfg.get("voice_female", DEFAULT_CONFIG["voice_female"])
+    VOICE_EN_MALE = cfg.get("voice_en_male", DEFAULT_CONFIG["voice_en_male"])
+    VOICE_EN_FEMALE = cfg.get("voice_en_female", DEFAULT_CONFIG["voice_en_female"])
+    try:
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def load_cached_voices() -> tuple[list[dict], list[dict]]:
+    """Loads discovered voices from cache file or returns default catalog."""
+    try:
+        if os.path.isfile(VOICES_CACHE_FILE):
+            with open(VOICES_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                males = data.get("male", [])
+                females = data.get("female", [])
+                if males and females:
+                    return males, females
+    except Exception:
+        pass
+    return list(DEFAULT_MALE_VOICES), list(DEFAULT_FEMALE_VOICES)
+
+async def fetch_and_cache_voices() -> tuple[list[dict], list[dict]]:
+    """Fetches live voices list from Microsoft Edge TTS and updates cache with Greek & Multilingual voices."""
+    try:
+        raw_voices = await edge_tts.list_voices()
+    except Exception:
+        return load_cached_voices()
+
+    male_voices = []
+    female_voices = []
+    seen_male = set()
+    seen_female = set()
+
+    for v in raw_voices:
+        short_name = v.get("ShortName", "")
+        gender = v.get("Gender", "")
+        locale = v.get("Locale", "")
+        friendly = v.get("FriendlyName", "")
+        sec_locales = v.get("SecondaryLocaleList", []) or []
+
+        is_el = (
+            locale.lower().startswith("el")
+            or any(s.lower().startswith("el") for s in sec_locales)
+            or "greek" in friendly.lower()
+        )
+        is_multi = "multilingual" in short_name.lower() or "multilingual" in friendly.lower()
+
+        if is_el or is_multi:
+            if "Nestoras" in short_name:
+                display = "el-GR - Νέστορας (Ελληνικά)"
+            elif "Athina" in short_name:
+                display = "el-GR - Αθηνά (Ελληνικά)"
+            elif is_multi:
+                parts = short_name.split("-")
+                name = parts[-1].replace("MultilingualNeural", "").replace("Neural", "")
+                display = f"{parts[0]}-{parts[1]} - {name} (Multilingual)"
+            else:
+                display = f"{locale} - {short_name}"
+
+            item = {"short_name": short_name, "display": display, "is_native_el": is_el}
+            if gender == "Male" and short_name not in seen_male:
+                seen_male.add(short_name)
+                male_voices.append(item)
+            elif gender == "Female" and short_name not in seen_female:
+                seen_female.add(short_name)
+                female_voices.append(item)
+
+    if not male_voices or not female_voices:
+        return load_cached_voices()
+
+    male_voices.sort(key=lambda x: (not x["is_native_el"], x["display"]))
+    female_voices.sort(key=lambda x: (not x["is_native_el"], x["display"]))
+
+    try:
+        os.makedirs(os.path.dirname(VOICES_CACHE_FILE), exist_ok=True)
+        with open(VOICES_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"male": male_voices, "female": female_voices, "timestamp": time.time()}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    return male_voices, female_voices
+
+async def background_voice_cache_check():
+    """Background task to discover newly added voices if cache is older than 7 days."""
+    need_refresh = True
+    if os.path.isfile(VOICES_CACHE_FILE):
+        try:
+            mtime = os.path.getmtime(VOICES_CACHE_FILE)
+            if time.time() - mtime < 7 * 86400:
+                need_refresh = False
+        except Exception:
+            pass
+    if need_refresh:
+        await fetch_and_cache_voices()
+
+def is_female_voice(voice: str) -> bool:
+    """Returns True if the voice is female (configured or inferred)."""
+    if not voice:
+        return False
+    if voice in (VOICE_FEMALE, VOICE_EN_FEMALE):
+        return True
+    if voice in (VOICE_MALE, VOICE_EN_MALE):
+        return False
+    v_lower = voice.lower()
+    if any(k in v_lower for k in ("female", "athina", "emma", "ava", "vivienne", "thalita", "sonia")):
+        return True
+    return False
+
+def is_english_voice(voice: str) -> bool:
+    """Returns True if the voice is primarily English (not multilingual or Greek)."""
+    if not voice:
+        return False
+    if voice in (VOICE_EN_MALE, VOICE_EN_FEMALE):
+        return True
+    v_lower = voice.lower()
+    return v_lower.startswith("en-") and "multilingual" not in v_lower
+
+def get_alternate_voice(voice: str) -> str:
+    """Returns the complementary gender voice for rate-limiting fallback."""
+    is_eng = is_english_voice(voice)
+    if is_female_voice(voice):
+        return VOICE_EN_MALE if is_eng else VOICE_MALE
+    else:
+        return VOICE_EN_FEMALE if is_eng else VOICE_FEMALE
+
+# Initialize active settings at module load
+load_config()
 
 # Voice speed rates and natural pitch adjustments for warm, balanced pacing
 RATE_MALE = "-2%"
@@ -131,13 +317,13 @@ PITCH_FEMALE = "-1Hz"
 
 def get_voice_rate(voice: str) -> str:
     """Returns the speech rate for the given voice."""
-    if voice in (VOICE_FEMALE, VOICE_EN_FEMALE):
+    if is_female_voice(voice):
         return RATE_FEMALE
     return RATE_MALE
 
 def get_voice_pitch(voice: str) -> str:
     """Returns the natural pitch adjustment for the given voice."""
-    if voice in (VOICE_FEMALE, VOICE_EN_FEMALE):
+    if is_female_voice(voice):
         return PITCH_FEMALE
     return PITCH_MALE
 
@@ -151,6 +337,19 @@ def resolve_voice(voice_str: str, text: str = "") -> str:
         return VOICE_EN_MALE if is_eng else VOICE_MALE
     if v in ("female", "woman", "f", "γυναικα", "γυναίκα", "γυναικεια", "γυναικεία"):
         return VOICE_EN_FEMALE if is_eng else VOICE_FEMALE
+    v_clean = v.replace("-", "").replace("_", "")
+    if "nestoras" in v_clean:
+        return "el-GR-NestorasNeural"
+    if "athina" in v_clean:
+        return "el-GR-AthinaNeural"
+    if "brian" in v_clean:
+        return "en-US-BrianMultilingualNeural"
+    if "emma" in v_clean:
+        return "en-US-EmmaMultilingualNeural"
+    if "andrew" in v_clean:
+        return "en-US-AndrewMultilingualNeural"
+    if "ava" in v_clean:
+        return "en-US-AvaMultilingualNeural"
     return voice_str.strip()
 
 def normalize_rate(rate_str: str) -> str:
@@ -209,31 +408,60 @@ _EMOJI_RE = _re.compile(
 
 def clean_document_text(text: str) -> str:
     """
-    Cleans document text (especially DOCX) for visual rendering and speech:
-    - Normalizes 'ό'τι' / 'Ό'τι' (and variants with curly/grave apostrophes) to 'ότι' / 'Ότι'
-      so it is treated and pronounced as a single unified word instead of two words.
-    - Strips all unreadable characters, emojis, symbol dingbats, and private use glyphs
-      so that they do not appear as broken boxes in rendered video frames.
-    - Strips soft hyphens, zero-width spaces, replacement characters, and control characters.
+    Cleans document text (DOCX and PDF) for visual rendering and speech synthesis:
+    - Merges hyphenated words split across lines/spaces (e.g. 'πε- ριβάλλοντος' -> 'περιβάλλοντος').
+    - Merges elided Greek prefixes with apostrophe to next word (e.g. σ' αυτόν -> σαυτόν, απ' έξω -> απέξω).
+    - Normalizes 'ό'τι' / 'Ό'τι' (and variants with curly/grave apostrophes) to 'ότι' / 'Ότι'.
+    - Expands common Greek abbreviations periphrastically (e.g. κτλπ / κ.τ.λ. -> και τα λοιπά, π.χ. -> παραδείγματος χάρη).
+    - Strips emojis, unreadable symbols, zero-width chars, and soft hyphens.
     - Normalizes multiple whitespace into a single space.
     """
     if not text:
         return ""
-    # Normalize 'ό'τι' / 'Ό'τι' to 'ότι' / 'Ότι'
+
+    # 1. Merge words split by hyphen at end of line or across whitespace
+    text = _re.sub(r'(\b\w+)[-\xad\u2010—–]\s+([a-zA-Zα-ωΑ-Ω0-9ά-ώΆ-Ώ]+)', r'\1\2', text)
+    text = _re.sub(r'(\b\w+)[-\xad\u2010—–]\s*\n\s*(\w+\b)', r'\1\2', text)
+
+    # 2. Normalize 'ό'τι' / 'Ό'τι' to 'ότι' / 'Ότι'
     text = _re.sub(r"(?:\b|^)[όΌ]['’`´]τι(?:\b|$)", lambda m: "Ότι" if m.group(0)[0].isupper() else "ότι", text)
 
-    # Strip soft hyphens, zero-width spaces, joiners, BOM, and replacement char
+    # 3. Greek elision / apostrophe merging: join elided particle with the following word
+    apostrophe_pats = [
+        (r'\b([σΣsS])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([αΑaA][πΠpP])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([εΕeE][πΠpP])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([κΚkK][αΑaA][θΘ])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([γΓgG][ιΙiI])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([μΜmM][εΕeE][σΣsS])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+        (r'\b([κΚkK][ιΙiI])[\'’`´]\s*([α-ωΑ-Ωa-zA-Zά-ώΆ-Ώ]+)', r'\1\2'),
+    ]
+    for pat, rep in apostrophe_pats:
+        text = _re.sub(pat, r'\1\2', text)
+
+    # 4. Expand common Greek abbreviations
+    abbr_pats = [
+        (r'\bκ\.?τ\.?λ\.?π\.?\b', 'και τα λοιπά'),
+        (r'\bκ\.?τ\.?λ\.?\b', 'και τα λοιπά'),
+        (r'\bπ\.?χ\.?\b', 'παραδείγματος χάρη'),
+        (r'\bδηλ\.?\b', 'δηλαδή'),
+        (r'\bκ\.?[άα]\.?\b', 'και άλλα'),
+    ]
+    for pat, rep in abbr_pats:
+        text = _re.sub(pat, rep, text, flags=_re.IGNORECASE)
+
+    # 5. Strip soft hyphens, zero-width spaces, joiners, BOM, and replacement char
     for ch in ('\xad', '\u200b', '\u200c', '\u200d', '\ufeff', '\ufffd'):
         text = text.replace(ch, '')
     text = text.replace('\xa0', ' ')
 
-    # Strip emojis, symbols, and private-use area characters
+    # 6. Strip emojis, symbols, and private-use area characters
     text = _EMOJI_RE.sub(' ', text)
 
-    # Strip non-printable control characters
+    # 7. Strip non-printable control characters
     text = ''.join(c if (ord(c) >= 32 or c in '\n\t') else ' ' for c in text)
 
-    # Normalize excessive spaces
+    # 8. Normalize excessive spaces
     text = _re.sub(r'\s+', ' ', text).strip()
     return text
 
@@ -296,9 +524,11 @@ def extract_paragraphs(filepath: str) -> list[str]:
 
 def merge_pdf_blocks(blocks: list) -> list:
     """
-    Merge adjacent PDF text blocks that belong to the same paragraph.
-    Two consecutive blocks are merged when they are vertically close
-    (gap ≤ 1.8 × estimated line height) and horizontally overlapping.
+    Merge adjacent PDF text blocks that belong to the same paragraph in logical reading order.
+    - Two consecutive blocks are merged when they are vertically close (gap ≤ 1.8 × line height)
+      or when the first block ends with a hyphen / unclosed sentence, and horizontal overlap exists.
+    - Heading blocks or section titles (e.g. 4.1, 4.1.1) are preserved as standalone paragraphs.
+    - Multi-column layouts (e.g. two columns below a header) are processed in natural reading order.
 
     Input : list of fitz block tuples (x0, y0, x1, y1, text, block_no, block_type)
     Returns: list of (x0, y0, x1, y1, text) tuples.
@@ -309,43 +539,78 @@ def merge_pdf_blocks(blocks: list) -> list:
     if not text_blocks:
         return []
 
-    merged = []
-    cur_x0, cur_y0, cur_x1, cur_y1, cur_text = (
-        text_blocks[0][0], text_blocks[0][1],
-        text_blocks[0][2], text_blocks[0][3],
-        text_blocks[0][4].strip(),
-    )
+    # Sort blocks in natural reading order (column-aware)
+    if len(text_blocks) > 1:
+        min_x = min(b[0] for b in text_blocks)
+        max_x = max(b[2] for b in text_blocks)
+        mid_x = (min_x + max_x) / 2.0
 
-    for b in text_blocks[1:]:
-        bx0, by0, bx1, by1, btxt = b[0], b[1], b[2], b[3], b[4].strip()
-
-        # Estimate line height of current block
-        cur_height = cur_y1 - cur_y0
-        lines_estimate = max(1, cur_text.count('\n') + 1)
-        line_h = cur_height / lines_estimate
-
-        # Vertical gap between end of current block and start of next
-        v_gap = by0 - cur_y1
-
-        # Horizontal overlap check: blocks share at least some horizontal range
-        h_overlap = min(cur_x1, bx1) - max(cur_x0, bx0)
-
-        if v_gap >= 0 and v_gap <= line_h * 1.8 and h_overlap > -20:
-            # Merge: join with a space (replace internal newlines too)
-            cur_text = cur_text + " " + btxt
-            cur_x0 = min(cur_x0, bx0)
-            cur_y1 = by1
-            cur_x1 = max(cur_x1, bx1)
+        col_candidates = [b for b in text_blocks if b[1] >= 350]
+        col1 = [b for b in col_candidates if b[0] < mid_x]
+        col2 = [b for b in col_candidates if b[0] >= mid_x]
+        if col1 and col2:
+            top_h = sorted([b for b in text_blocks if b[1] < 350], key=lambda b: (b[1], b[0]))
+            c1 = sorted(col1, key=lambda b: b[1])
+            c2 = sorted(col2, key=lambda b: b[1])
+            text_blocks = top_h + c1 + c2
         else:
+            text_blocks = sorted(text_blocks, key=lambda b: (b[1], b[0]))
+
+    def _is_header(t: str) -> bool:
+        clean = t.strip()
+        if _re.match(r'^\d+(\.\d+)+', clean):
+            return True
+        if len(clean) < 60 and not clean.endswith('.'):
+            return True
+        return False
+
+    merged = []
+    idx = 0
+    while idx < len(text_blocks):
+        b = text_blocks[idx]
+        cur_x0, cur_y0, cur_x1, cur_y1 = b[0], b[1], b[2], b[3]
+        cur_text = b[4].strip()
+        idx += 1
+
+        if _is_header(cur_text):
             merged.append((cur_x0, cur_y0, cur_x1, cur_y1, cur_text))
-            cur_x0, cur_y0, cur_x1, cur_y1, cur_text = bx0, by0, bx1, by1, btxt
+            continue
 
-    merged.append((cur_x0, cur_y0, cur_x1, cur_y1, cur_text))
+        while idx < len(text_blocks):
+            next_b = text_blocks[idx]
+            next_t = next_b[4].strip()
+            if _is_header(next_t):
+                break
 
-    # Clean up internal newlines in each merged block
+            ends_hyphen = any(cur_text.rstrip().endswith(h) for h in ['-', '\xad', '\u2010', '—', '–'])
+            ends_punct = cur_text.rstrip().endswith(('.', '!', '?', ';', ':', '»', '”'))
+            starts_lower = next_t[0].islower() if next_t else False
+
+            # Line height & gap
+            cur_height = cur_y1 - cur_y0
+            lines_estimate = max(1, cur_text.count('\n') + 1)
+            line_h = cur_height / lines_estimate
+            v_gap = next_b[1] - cur_y1
+            h_overlap = min(cur_x1, next_b[2]) - max(cur_x0, next_b[0])
+
+            is_close = (v_gap >= 0 and v_gap <= line_h * 1.8 and h_overlap > -20)
+
+            if ends_hyphen or (not ends_punct and starts_lower) or is_close:
+                cur_text = cur_text + " " + next_t
+                cur_x0 = min(cur_x0, next_b[0])
+                cur_y0 = min(cur_y0, next_b[1])
+                cur_x1 = max(cur_x1, next_b[2])
+                cur_y1 = max(cur_y1, next_b[3])
+                idx += 1
+            else:
+                break
+
+        merged.append((cur_x0, cur_y0, cur_x1, cur_y1, cur_text))
+
+    # Clean up internal newlines and hyphens in each merged block
     result = []
     for (x0, y0, x1, y1, t) in merged:
-        clean = " ".join(t.splitlines()).strip()
+        clean = clean_document_text(t)
         result.append((x0, y0, x1, y1, clean))
 
     return result
@@ -645,23 +910,83 @@ def extract_paragraphs_pdf_with_pos(filepath: str) -> list[tuple]:
 
 def get_pdf_word_rects(pdf_doc, page_idx: int, para_rect: fitz.Rect) -> list[tuple]:
     """
-    Return list of (word_text, fitz.Rect) for words within para_rect on page_idx.
-    Uses fitz word-level extraction.
+    Return list of (word_text, list[fitz.Rect]) for words within para_rect on page_idx.
+    Uses fitz word-level extraction and handles:
+    - Words broken by hyphens across lines (unites rectangles).
+    - Words with elided prefixes with apostrophe (e.g. σ' αυτόν -> σαυτόν, uniting rectangles).
     """
     page = pdf_doc[page_idx]
     # get_text("words") returns (x0, y0, x1, y1, "word", block_no, line_no, word_no)
-    words = page.get_text("words")
+    raw_words = page.get_text("words")
     result = []
-    for w in words:
+    i = 0
+    while i < len(raw_words):
+        w = raw_words[i]
         word_rect = fitz.Rect(w[0], w[1], w[2], w[3])
         word_text = w[4]
-        # Skip words that are pure emoji / symbols (TTS won't produce word-boundaries for them)
+
+        # Skip words that are pure emoji / symbols
         if not any(c.isalpha() or c.isdigit() for c in word_text):
+            i += 1
             continue
-        # Only include words that intersect with the paragraph block
+
+        # 1. Hyphen at end of word: 'πε-' + 'ριβάλλοντος' -> 'περιβάλλοντος'
+        if i + 1 < len(raw_words) and any(word_text.endswith(h) for h in ['-', '\xad', '\u2010', '—', '–']):
+            clean_p = _re.sub(r'[-\xad\u2010—–]+$', '', word_text)
+            next_w = raw_words[i + 1]
+            next_text = next_w[4]
+            next_rect = fitz.Rect(next_w[0], next_w[1], next_w[2], next_w[3])
+            combined_text = clean_p + next_text
+            combined_rects = [word_rect, next_rect]
+            if word_rect.intersects(para_rect) or next_rect.intersects(para_rect):
+                result.append((combined_text, combined_rects))
+            i += 2
+            continue
+
+        # 2. Elided prefix with apostrophe: 'σ’' + 'αυτό' -> 'σαυτό'
+        if i + 1 < len(raw_words) and _re.match(r'^(σ|απ|επ|καθ|γι|μεσ|κι)[\'’`´]$', word_text, flags=_re.IGNORECASE):
+            clean_p = word_text[:-1]
+            next_w = raw_words[i + 1]
+            next_text = next_w[4]
+            next_rect = fitz.Rect(next_w[0], next_w[1], next_w[2], next_w[3])
+            combined_text = clean_p + next_text
+            combined_rects = [word_rect, next_rect]
+            if word_rect.intersects(para_rect) or next_rect.intersects(para_rect):
+                result.append((combined_text, combined_rects))
+            i += 2
+            continue
+
+        # Normal single word
         if word_rect.intersects(para_rect):
-            result.append((word_text, word_rect))
+            result.append((word_text, [word_rect]))
+        i += 1
+
     return result
+
+
+def get_pdf_view_transform(page_rect, para_rect=None, target_w: int = VIDEO_W, target_h: int = VIDEO_H):
+    """
+    Computes scale, x_offset, and y_offset to display a PDF page filling the full video width.
+    - If the scaled page height exceeds target_h, smooth camera framing centers on para_rect (clamped to page bounds).
+    - If the scaled page fits inside target_h, it is vertically centered on the canvas.
+    """
+    scale_w = target_w / page_rect.width
+    scale_h = target_h / page_rect.height
+    scale = max(scale_w, scale_h)
+    rendered_h = int(page_rect.height * scale)
+    x_off = 0
+    if rendered_h <= target_h:
+        y_off = (target_h - rendered_h) // 2
+    else:
+        if para_rect is not None:
+            para_center_y = (para_rect.y0 + para_rect.y1) / 2.0 * scale
+        else:
+            para_center_y = rendered_h / 2.0
+        y_off = int(target_h / 2.0 - para_center_y)
+        max_y_off = 0
+        min_y_off = target_h - rendered_h
+        y_off = max(min_y_off, min(max_y_off, y_off))
+    return scale, x_off, y_off
 
 
 def render_page_pdf_image(
@@ -673,7 +998,7 @@ def render_page_pdf_image(
     target_h: int = VIDEO_H,
 ):
     """
-    Render a PDF page as a PIL RGBA image sized to fit target_w x target_h.
+    Render a PDF page as a PIL RGBA image filling the full target_w width.
     - highlight_rect: paragraph-level semi-transparent highlight (fitz.Rect)
     - word_highlight_rect: word-level bright highlight (fitz.Rect), drawn on top
     Returns a PIL Image (RGB).
@@ -682,16 +1007,14 @@ def render_page_pdf_image(
 
     page = pdf_doc[page_idx]
     page_rect = page.rect
-    scale = min(target_w / page_rect.width, target_h / page_rect.height)
+    scale, x_off, y_off = get_pdf_view_transform(page_rect, highlight_rect, target_w, target_h)
     mat = fitz.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=mat, alpha=False)
 
     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
-    # Centre the page on a dark canvas
+    # Place page on canvas (fills full width; vertically framed/centered)
     canvas = Image.new("RGB", (target_w, target_h), (30, 30, 40))
-    x_off = (target_w - img.width) // 2
-    y_off = (target_h - img.height) // 2
     canvas.paste(img, (x_off, y_off))
 
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -1083,8 +1406,8 @@ def get_mp3_duration(path: str) -> float:
 def align_word_timings_to_text(word_timings: list[dict], text: str, total_duration: float = 0.0) -> list[dict]:
     """
     The TTS engine may return WordBoundary words in a slightly different order
-    or with punctuation stripped. We do a best-effort match of timing words
-    to the actual words in `text` so that highlights correspond to visible tokens.
+    or with punctuation/dots stripped (e.g. section numbers '4.1.1' returned as '4', '1', '1').
+    We fuse broken multi-digit section numbers and match timing words to the actual words in `text`.
     If Edge-TTS omitted or dropped trailing words before paragraph end,
     interpolates timestamps so that every single word in text is highlighted!
 
@@ -1094,7 +1417,37 @@ def align_word_timings_to_text(word_timings: list[dict], text: str, total_durati
     text_words = text.split()
     if not text_words:
         return []
-    timing_words = [t.copy() for t in word_timings]
+
+    # 1. Fuse multi-part section numbers (e.g. ['4', '1', '1'] -> '4.1.1')
+    fused_timings = []
+    w_idx = 0
+    n_timings = len(word_timings)
+    while w_idx < n_timings:
+        matched_fuse = False
+        for tw in text_words:
+            clean_tw = tw.strip(".,;:!?\"'()[]»«—–-")
+            if _re.match(r'^\d+(\.\d+)+$', clean_tw):
+                digits = clean_tw.split('.')
+                k = len(digits)
+                if w_idx + k <= n_timings:
+                    cands = [word_timings[w_idx + j]["word"].strip(".,;:!?\"'()[]»«—–-") for j in range(k)]
+                    if cands == digits:
+                        start_off = word_timings[w_idx]["offset_s"]
+                        last_item = word_timings[w_idx + k - 1]
+                        end_off = last_item["offset_s"] + last_item.get("duration_s", 0.3)
+                        fused_timings.append({
+                            "offset_s": start_off,
+                            "duration_s": max(0.04, end_off - start_off),
+                            "word": tw,
+                        })
+                        w_idx += k
+                        matched_fuse = True
+                        break
+        if not matched_fuse:
+            fused_timings.append(word_timings[w_idx].copy())
+            w_idx += 1
+
+    timing_words = fused_timings
 
     def _normalize(w: str) -> str:
         return (
@@ -1243,7 +1596,7 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                     ok = await generate_tts_chunk(chunk, voice, chunk_audio_path, rate=current_rate)
                     if not ok or not os.path.exists(chunk_audio_path) or os.path.getsize(chunk_audio_path) <= 500:
                         # Fallback 2: try alternative voice (e.g. if one voice is rate-limited)
-                        alt_voice = VOICE_MALE if voice == VOICE_FEMALE else (VOICE_FEMALE if voice == VOICE_MALE else voice)
+                        alt_voice = get_alternate_voice(voice)
                         alt_rate = rate_override if rate_override else get_voice_rate(alt_voice)
                         ok = await generate_tts_chunk(chunk, alt_voice, chunk_audio_path, rate=alt_rate)
 
@@ -1264,7 +1617,7 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                 raise RuntimeError(f"Αποτυχία παραγωγής ήχου για την παράγραφο {i+1}. Παρακαλώ ελέγξτε τη σύνδεση στο διαδίκτυο.")
 
             # ── 3. Align word timings to actual text ──────────────────────────
-            is_female_voice = voice in (VOICE_FEMALE, VOICE_EN_FEMALE)
+            female_speaker = is_female_voice(voice)
             if all_word_timings:
                 all_word_timings = align_word_timings_to_text(all_word_timings, text, total_duration)
             elif ext == 'docx' and combined_audio is not None and total_duration > 0:
@@ -1311,12 +1664,10 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                         highlight_rect=para_rect,
                         word_highlight_rect=None,
                     )
-                    # Normalise word rects for this page (scale + offset)
+                    # Normalise word rects for this page using full-width transform
                     page = pdf_doc[page_idx]
                     page_rect = page.rect
-                    scale = min(VIDEO_W / page_rect.width, VIDEO_H / page_rect.height)
-                    x_off = (VIDEO_W - int(page_rect.width * scale)) // 2
-                    y_off = (VIDEO_H - int(page_rect.height * scale)) // 2
+                    scale, x_off, y_off = get_pdf_view_transform(page_rect, para_rect, VIDEO_W, VIDEO_H)
 
                     # Sequential pointer into pdf_word_rects
                     wr_ptr = 0
@@ -1364,14 +1715,17 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                         MAX_CACHE = 8
 
                         def make_frame(t):
-                            active_rect = None
+                            active_rects = None
                             for entry in wrt:
                                 if entry["start"] <= t < entry["end"]:
-                                    active_rect = entry["rect"]
+                                    active_rects = entry["rect"]
                                     break
 
                             # Create a hashable key for the cache
-                            rect_key = (active_rect.x0, active_rect.y0, active_rect.x1, active_rect.y1) if active_rect else None
+                            if active_rects:
+                                rect_key = tuple((r.x0, r.y0, r.x1, r.y1) for r in active_rects)
+                            else:
+                                rect_key = None
                             
                             if rect_key not in cache:
                                 while len(cache) >= MAX_CACHE:
@@ -1387,12 +1741,14 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                                 frame_img = base.copy()
                                 overlay = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
                                 draw = ImageDraw.Draw(overlay)
-                                wx0 = int(active_rect.x0 * s) + xo
-                                wy0 = int(active_rect.y0 * s) + yo
-                                wx1 = int(active_rect.x1 * s) + xo
-                                wy1 = int(active_rect.y1 * s) + yo
-                                draw.rectangle([wx0, wy0, wx1, wy1], fill=(57, 255, 20, 140))
-                                draw.rectangle([wx0, wy0, wx1, wy1], outline=(57, 255, 20, 255), width=3)
+                                if active_rects:
+                                    for r in active_rects:
+                                        wx0 = int(r.x0 * s) + xo
+                                        wy0 = int(r.y0 * s) + yo
+                                        wx1 = int(r.x1 * s) + xo
+                                        wy1 = int(r.y1 * s) + yo
+                                        draw.rectangle([wx0, wy0, wx1, wy1], fill=(57, 255, 20, 140))
+                                        draw.rectangle([wx0, wy0, wx1, wy1], outline=(57, 255, 20, 255), width=3)
                                 frame_img = Image.alpha_composite(frame_img.convert("RGBA"), overlay)
                                 cache[rect_key] = np.array(frame_img.convert("RGB"))
                             
@@ -1468,7 +1824,7 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
 
                         return make_frame_docx
 
-                    docx_f = create_docx_frame_func(word_render_timings, text, para_idx, total, is_female_voice)
+                    docx_f = create_docx_frame_func(word_render_timings, text, para_idx, total, female_speaker)
                     para_clip_duration = (total_duration + VIDEO_TAIL_BUFFER_SEC) if (i == total - 1) else (total_duration + PARAGRAPH_PAUSE_SEC)
                     para_clips.append(VideoClip(docx_f, duration=para_clip_duration))
 
@@ -1482,7 +1838,7 @@ async def convert_to_video(filepath: str, output_path: str, progress_callback, v
                     frame_img = render_page_pdf_image(pdf_doc, page_idx, highlight_rect=rect)
                 else:
                     _, para_idx, _ = para_item
-                    frame_img = render_docx_paragraph_image(text, para_idx, total, mouth_state=-1, is_female=is_female_voice)
+                    frame_img = render_docx_paragraph_image(text, para_idx, total, mouth_state=-1, is_female=female_speaker)
 
                 frame_np = np.array(frame_img.convert("RGB"))
                 para_clip_duration = (total_duration + VIDEO_TAIL_BUFFER_SEC) if (i == total - 1) else (total_duration + PARAGRAPH_PAUSE_SEC)
@@ -1646,7 +2002,7 @@ async def convert_to_marquee_video(filepath: str, output_path: str, progress_cal
                     ok = await generate_tts_chunk(chunk, voice, chunk_audio_path, rate=current_rate)
                     if not ok or not os.path.exists(chunk_audio_path) or os.path.getsize(chunk_audio_path) <= 500:
                         # Fallback 2: try alternative voice
-                        alt_voice = VOICE_MALE if voice == VOICE_FEMALE else (VOICE_FEMALE if voice == VOICE_MALE else voice)
+                        alt_voice = get_alternate_voice(voice)
                         alt_rate = rate_override if rate_override else get_voice_rate(alt_voice)
                         ok = await generate_tts_chunk(chunk, alt_voice, chunk_audio_path, rate=alt_rate)
 
@@ -1853,7 +2209,7 @@ async def convert_to_audio(paragraphs: list[str], output_path: str, progress_cal
                 temp_file = os.path.join(temp_dir, f"p{p_idx}_c{c_idx}.mp3")
                 ok = await generate_tts_chunk(chunk, voice, temp_file, rate=current_rate)
                 if not ok or not os.path.exists(temp_file) or os.path.getsize(temp_file) <= 500:
-                    alt_voice = VOICE_MALE if voice == VOICE_FEMALE else (VOICE_FEMALE if voice == VOICE_MALE else voice)
+                    alt_voice = get_alternate_voice(voice)
                     alt_rate = rate_override if rate_override else get_voice_rate(alt_voice)
                     ok = await generate_tts_chunk(chunk, alt_voice, temp_file, rate=alt_rate)
 
@@ -1911,6 +2267,7 @@ async def convert_to_audio(paragraphs: list[str], output_path: str, progress_cal
 
 def main(page: ft.Page):
     get_app_user_dir("Spyken")
+    load_config()
     page.title = "Spyken - Ψηφιακός Εκφωνητής (MP3 & MP4)"
     page.window.width = 680
     page.window.height = 740
@@ -1922,6 +2279,44 @@ def main(page: ft.Page):
     page.padding = 30
     page.run_task(page.window.center)
     page.run_task(asyncio.to_thread, sync_edge_tts_clock)
+    page.run_task(background_voice_cache_check)
+
+    # Safe process tree termination on window close to avoid orphaned flet.exe processes
+    page.window.prevent_close = True
+
+    async def on_window_event(e):
+        ev_type = getattr(e, "type", None)
+        ev_data = getattr(e, "data", None)
+        is_close = (
+            ev_type == ft.WindowEventType.CLOSE
+            or ev_type == "close"
+            or str(ev_type).lower().endswith("close")
+            or ev_data == "close"
+        )
+        if is_close:
+            page.window.prevent_close = False
+            try:
+                await page.window.destroy()
+            except Exception:
+                pass
+            if sys.platform == "win32":
+                import subprocess
+                subprocess.run(
+                    f"taskkill /F /T /PID {os.getpid()}",
+                    shell=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                sys.exit(0)
+            else:
+                import signal
+                try:
+                    os.killpg(os.getpgid(os.getpid()), signal.SIGTERM)
+                except Exception:
+                    pass
+                sys.exit(0)
+
+    page.window.on_event = on_window_event
 
 
     # UI Elements
@@ -2258,11 +2653,204 @@ def main(page: ft.Page):
             status_text.color = ft.Colors.GREEN_400
         page.update()
 
+    # ── Settings dialog ───────────────────────────────────────────────────────
+
+    def open_settings(e):
+        males, females = load_cached_voices()
+
+        # Ensure active configured voices are in the options list
+        male_keys = {m["short_name"] for m in males}
+        if VOICE_MALE not in male_keys:
+            males.insert(0, {"short_name": VOICE_MALE, "display": f"Προσαρμοσμένη - {VOICE_MALE}", "is_native_el": False})
+
+        female_keys = {f["short_name"] for f in females}
+        if VOICE_FEMALE not in female_keys:
+            females.insert(0, {"short_name": VOICE_FEMALE, "display": f"Προσαρμοσμένη - {VOICE_FEMALE}", "is_native_el": False})
+
+        male_dropdown = ft.Dropdown(
+            label="Ανδρική Φωνή (Προεπιλογή)",
+            value=VOICE_MALE,
+            options=[ft.DropdownOption(key=m["short_name"], text=m["display"]) for m in males],
+            border=ft.OutlineInputBorder(border_radius=8, side=ft.BorderSide(1, ft.Colors.BLUE_400)),
+            expand=True,
+        )
+
+        female_dropdown = ft.Dropdown(
+            label="Γυναικεία Φωνή (Προεπιλογή)",
+            value=VOICE_FEMALE,
+            options=[ft.DropdownOption(key=f["short_name"], text=f["display"]) for f in females],
+            border=ft.OutlineInputBorder(border_radius=8, side=ft.BorderSide(1, ft.Colors.PURPLE_400)),
+            expand=True,
+        )
+
+        settings_status = ft.Text("", size=12, color=ft.Colors.GREEN_400)
+        preview_indicator = ft.ProgressRing(width=16, height=16, stroke_width=2, visible=False)
+
+        async def preview_voice_task(voice_name: str, sample_phrase: str, btn: ft.Button):
+            btn.disabled = True
+            preview_indicator.visible = True
+            settings_status.value = "🔊 Δοκιμή φωνής..."
+            settings_status.color = ft.Colors.AMBER_300
+            page.update()
+            try:
+                temp_dir = tempfile.gettempdir()
+                temp_audio = os.path.join(temp_dir, f"spyken_preview_{os.getpid()}.mp3")
+                ok = await generate_tts_chunk(sample_phrase, voice_name, temp_audio)
+                if ok and os.path.isfile(temp_audio):
+                    post_process_audio_file(temp_audio, warm_eq=True, micro_fade=True, normalize_loudness=True)
+                    await asyncio.to_thread(play_audio_windows, temp_audio)
+                    settings_status.value = "✅ Ολοκληρώθηκε η δοκιμή!"
+                    settings_status.color = ft.Colors.GREEN_400
+                else:
+                    settings_status.value = "⚠️ Αποτυχία σύνθεσης δοκιμής."
+                    settings_status.color = ft.Colors.RED_400
+            except Exception as ex:
+                settings_status.value = f"Σφάλμα δοκιμής: {ex}"
+                settings_status.color = ft.Colors.RED_400
+            finally:
+                btn.disabled = False
+                preview_indicator.visible = False
+                page.update()
+
+        def test_male_clicked(ev):
+            page.run_task(
+                preview_voice_task,
+                male_dropdown.value,
+                "Καλημέρα σας, αυτή είναι η επιλεγμένη ανδρική φωνή εκφώνησης.",
+                test_male_btn,
+            )
+
+        def test_female_clicked(ev):
+            page.run_task(
+                preview_voice_task,
+                female_dropdown.value,
+                "Καλημέρα σας, αυτή είναι η επιλεγμένη γυναικεία φωνή εκφώνησης.",
+                test_female_btn,
+            )
+
+        test_male_btn = ft.Button(
+            content=ft.Row([ft.Icon(ft.Icons.VOLUME_UP, size=16), ft.Text("Δοκιμή", size=13)], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
+            on_click=test_male_clicked,
+            style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_700, color=ft.Colors.WHITE),
+            tooltip="Ακρόαση ανδρικής φωνής",
+        )
+
+        test_female_btn = ft.Button(
+            content=ft.Row([ft.Icon(ft.Icons.VOLUME_UP, size=16), ft.Text("Δοκιμή", size=13)], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
+            on_click=test_female_clicked,
+            style=ft.ButtonStyle(bgcolor=ft.Colors.PURPLE_700, color=ft.Colors.WHITE),
+            tooltip="Ακρόαση γυναικείας φωνής",
+        )
+
+        async def refresh_voices_task(btn: ft.Button):
+            btn.disabled = True
+            settings_status.value = "🔄 Έλεγχος νέων φωνών από Microsoft Edge..."
+            settings_status.color = ft.Colors.BLUE_300
+            preview_indicator.visible = True
+            page.update()
+            try:
+                new_males, new_females = await fetch_and_cache_voices()
+                male_dropdown.options = [ft.DropdownOption(key=m["short_name"], text=m["display"]) for m in new_males]
+                female_dropdown.options = [ft.DropdownOption(key=f["short_name"], text=f["display"]) for f in new_females]
+                settings_status.value = f"✅ Βρέθηκαν {len(new_males)} ανδρικές και {len(new_females)} γυναικείες φωνές!"
+                settings_status.color = ft.Colors.GREEN_400
+            except Exception as ex:
+                settings_status.value = f"Σφάλμα ανανέωσης: {ex}"
+                settings_status.color = ft.Colors.RED_400
+            finally:
+                btn.disabled = False
+                preview_indicator.visible = False
+                page.update()
+
+        def refresh_clicked(ev):
+            page.run_task(refresh_voices_task, refresh_btn)
+
+        refresh_btn = ft.Button(
+            content=ft.Row([ft.Icon(ft.Icons.REFRESH, size=16), ft.Text("Ανανέωση Λίστας από Edge", size=13)], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
+            on_click=refresh_clicked,
+            style=ft.ButtonStyle(bgcolor=ft.Colors.BLUE_GREY_700, color=ft.Colors.WHITE),
+            tooltip="Αναζήτηση νέων ελληνικών και πολυγλωσσικών φωνών από το διαδίκτυο",
+        )
+
+        def save_clicked(ev):
+            chosen_male = male_dropdown.value or VOICE_MALE
+            chosen_female = female_dropdown.value or VOICE_FEMALE
+            save_config({"voice_male": chosen_male, "voice_female": chosen_female})
+            page.pop_dialog()
+            status_text.value = f"✅ Οι φωνές αποθηκεύτηκαν: {chosen_male} & {chosen_female}"
+            status_text.color = ft.Colors.GREEN_400
+            page.update()
+
+        def reset_defaults_clicked(ev):
+            male_dropdown.value = DEFAULT_CONFIG["voice_male"]
+            female_dropdown.value = DEFAULT_CONFIG["voice_female"]
+            page.update()
+
+        dlg = ft.AlertDialog(
+            title=ft.Row(
+                [
+                    ft.Icon(ft.Icons.SETTINGS, color=ft.Colors.AMBER_400, size=24),
+                    ft.Text("Ρυθμίσεις Φωνών Εκφώνησης", size=20, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400),
+                ],
+                spacing=8,
+            ),
+            content=ft.Container(
+                content=ft.Column(
+                    [
+                        ft.Text(
+                            "Επιλέξτε ποιες φωνές θα χρησιμοποιούνται για την ανδρική και γυναικεία εκφώνηση κειμένων και βίντεο. "
+                            "Το σύστημα ανιχνεύει αυτόματα όλες τις διαθέσιμες Ελληνικές και Πολυγλωσσικές (Multilingual) φωνές του Edge.",
+                            size=13,
+                            color=ft.Colors.GREY_300,
+                        ),
+                        ft.Divider(height=10, color=ft.Colors.WHITE_24),
+                        ft.Text("👨 Ανδρική Φωνή:", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_200),
+                        ft.Row([male_dropdown, test_male_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                        ft.Divider(height=10, color=ft.Colors.WHITE_24),
+                        ft.Text("👩 Γυναικεία Φωνή:", size=14, weight=ft.FontWeight.BOLD, color=ft.Colors.PURPLE_200),
+                        ft.Row([female_dropdown, test_female_btn], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                        ft.Divider(height=10, color=ft.Colors.WHITE_24),
+                        ft.Row([refresh_btn, preview_indicator, settings_status], vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=10),
+                    ],
+                    spacing=10,
+                    scroll=ft.ScrollMode.AUTO,
+                ),
+                width=540,
+                height=360,
+                padding=10,
+            ),
+            actions=[
+                ft.Button(
+                    content=ft.Text("Επαναφορά"),
+                    on_click=reset_defaults_clicked,
+                    style=ft.ButtonStyle(color=ft.Colors.GREY_400),
+                ),
+                ft.Button(
+                    content=ft.Text("Ακύρωση"),
+                    on_click=lambda ev: page.pop_dialog(),
+                    style=ft.ButtonStyle(color=ft.Colors.GREY_300),
+                ),
+                ft.Button(
+                    content=ft.Row([ft.Icon(ft.Icons.SAVE, size=16), ft.Text("Αποθήκευση")], spacing=4),
+                    on_click=save_clicked,
+                    style=ft.ButtonStyle(bgcolor=ft.Colors.GREEN_700, color=ft.Colors.WHITE),
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.show_dialog(dlg)
+
     # ── About dialog ──────────────────────────────────────────────────────────
 
     def open_about(e):
         dlg = ft.AlertDialog(
-            title=ft.Text("🎵 Spyken by spyalekos", size=24, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400),
+            title=ft.Row(
+                [
+                    ft.Icon(ft.Icons.RECORD_VOICE_OVER, color=ft.Colors.AMBER_400, size=24),
+                    ft.Text("Spyken", size=22, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400),
+                ],
+                spacing=8,
+            ),
             content=ft.Container(
                 content=ft.Column(
                     [
@@ -2276,6 +2864,7 @@ def main(page: ft.Page):
                         ft.Text("• Μετατροπή σε MP4: Βίντεο παρουσίασης (1280×720) με οπτική προβολή των σελίδων PDF ή παραγράφων DOCX. Στα έγγραφα DOCX ενσωματώνεται διαδραστικός καρτούν-δάσκαλος avatar με δυναμική κίνηση ομιλίας συγχρονισμένη με την εκφώνηση και πράσινο φωτισμό κάθε λέξης.", size=13, color=ft.Colors.GREY_300),
                         ft.Text("• Marquee Video: Οριζόντιο banner (1920×108) με οριζόντια κυλιόμενο κείμενο και πράσινο φωσφορίζον highlight στην ενεργή λέξη. Ιδανικό για tickers και επικαλύψεις βίντεο.", size=13, color=ft.Colors.GREY_300),
                         ft.Text("• Έξυπνη Ανίχνευση Γλώσσας: Αυτόματη εναλλαγή μεταξύ Ελληνικών και Αγγλικών φωνών ανάλογα με το κείμενο.", size=13, color=ft.Colors.GREY_300),
+                        ft.Text("• Δυναμική Επιλογή Φωνών (Ρυθμίσεις): Επιλογή προτιμώμενων φωνών (ανδρικής και γυναικείας) από όλες τις διαθέσιμες Ελληνικές και Multilingual φωνές του Edge TTS με δυνατότητα άμεσης ακρόασης (δοκιμής).", size=13, color=ft.Colors.GREY_300),
                         ft.Text("• Πλήρης Γραμμή Εντολών (Headless CLI): Όλες οι λειτουργίες (εκφώνηση κειμένου, μετατροπή αρχείων σε MP3, MP4 ή Marquee Video) εκτελούνται απευθείας από το τερματικό χωρίς άνοιγμα του παραθύρου.", size=13, color=ft.Colors.GREY_300),
                         
                         ft.Divider(height=10, color=ft.Colors.WHITE_24),
@@ -2285,17 +2874,17 @@ def main(page: ft.Page):
                         ft.Text("1. Επιλογή Αρχείων: Πατήστε το κουμπί για να επιλέξετε ένα ή περισσότερα αρχεία .docx ή .pdf.", size=13, color=ft.Colors.GREY_300),
                         ft.Text("2. Εκτέλεση Μετατροπής: Πατήστε ένα από τα τρία κουμπιά (MP3, MP4, Marquee Video) για να ξεκινήσει η επεξεργασία.", size=13, color=ft.Colors.GREY_300),
                         ft.Text("3. Αποθήκευση: Τα παραγόμενα αρχεία αποθηκεύονται αυτόματα στον ίδιο φάκελο με τα αρχικά σας έγγραφα με κατάλληλη ονοματολογία (_marquee.mp4, .mp4, .mp3).", size=13, color=ft.Colors.GREY_300),
-                        ft.Text("4. Καθαρισμός: Πατήστε 'Καθαρισμός' αν θέλετε να αδειάσετε τη λίστα των επιλεγμένων αρχείων σας.", size=13, color=ft.Colors.GREY_300),
+                        ft.Text("4. Ρυθμίσεις Φωνών: Πατήστε το εικονίδιο ⚙️ στην κορυφή για να επιλέξετε ή να δοκιμάσετε διαφορετικές φωνές.", size=13, color=ft.Colors.GREY_300),
                         ft.Text("5. Χρήση από Τερματικό (CLI): Εκτελέστε 'Spyken.exe -h' ή 'Spyken.exe -v αρχείο.docx' απευθείας από τη γραμμή εντολών.", size=13, color=ft.Colors.GREY_300),
                         
                         ft.Divider(height=10, color=ft.Colors.WHITE_24),
                         
-                        # 🎶 Φωνές
-                        ft.Text("🎶 Φωνές που χρησιμοποιούνται:", size=14, color=ft.Colors.AMBER_200),
-                        ft.Text("  • Ελληνική Ανδρική: el-GR-NestorasNeural", size=13, color=ft.Colors.GREY_400),
-                        ft.Text("  • Ελληνική Γυναικεία: el-GR-AthinaNeural", size=13, color=ft.Colors.GREY_400),
-                        ft.Text("  • Αγγλική Ανδρική: en-GB-RyanNeural", size=13, color=ft.Colors.GREY_400),
-                        ft.Text("  • Αγγλική Γυναικεία: en-GB-SoniaNeural", size=13, color=ft.Colors.GREY_400),
+                        # 🎶 Ενεργές Φωνές
+                        ft.Text("🎶 Ενεργές Φωνές Εκφώνησης:", size=14, color=ft.Colors.AMBER_200),
+                        ft.Text(f"  • Ανδρική: {VOICE_MALE}", size=13, color=ft.Colors.GREY_400),
+                        ft.Text(f"  • Γυναικεία: {VOICE_FEMALE}", size=13, color=ft.Colors.GREY_400),
+                        ft.Text(f"  • Αγγλική Ανδρική: {VOICE_EN_MALE}", size=13, color=ft.Colors.GREY_400),
+                        ft.Text(f"  • Αγγλική Γυναικεία: {VOICE_EN_FEMALE}", size=13, color=ft.Colors.GREY_400),
                         
                         ft.Divider(height=10, color=ft.Colors.WHITE_24),
                         ft.Text("Spyken • Ψηφιακός Εκφωνητής", size=13, color=ft.Colors.GREY_500),
@@ -2308,7 +2897,11 @@ def main(page: ft.Page):
                 padding=10,
             ),
             actions=[
-                ft.TextButton("Κλείσιμο", on_click=lambda e: page.pop_dialog())
+                ft.Button(
+                    content=ft.Text("Κλείσιμο"),
+                    on_click=lambda e: page.pop_dialog(),
+                    style=ft.ButtonStyle(color=ft.Colors.GREY_300),
+                )
             ],
             actions_alignment=ft.MainAxisAlignment.END,
         )
@@ -2317,47 +2910,68 @@ def main(page: ft.Page):
     # ── Buttons ───────────────────────────────────────────────────────────────
 
     pick_btn = ft.Button(
-        "Επιλογή Αρχείων (.docx, .pdf)",
-        icon=ft.Icons.FOLDER_OPEN,
+        content=ft.Row(
+            [ft.Icon(ft.Icons.FOLDER_OPEN, color=ft.Colors.WHITE, size=18), ft.Text("Επιλογή Αρχείων (.docx, .pdf)", color=ft.Colors.WHITE)],
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+        ),
         on_click=pick_files_clicked,
-        style=ft.ButtonStyle(bgcolor=ft.Colors.INDIGO_700, color=ft.Colors.WHITE)
+        style=ft.ButtonStyle(bgcolor=ft.Colors.INDIGO_700),
     )
 
     clear_btn = ft.Button(
-        "Καθαρισμός Λίστας",
-        icon=ft.Icons.CLEAR,
+        content=ft.Row(
+            [ft.Icon(ft.Icons.CLEAR, color=ft.Colors.WHITE, size=18), ft.Text("Καθαρισμός Λίστας", color=ft.Colors.WHITE)],
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+        ),
         on_click=clear_files,
-        style=ft.ButtonStyle(bgcolor=ft.Colors.RED_900, color=ft.Colors.WHITE)
+        style=ft.ButtonStyle(bgcolor=ft.Colors.RED_900),
     )
 
     convert_btn = ft.Button(
-        "Μετατροπή σε MP3",
-        icon=ft.Icons.AUDIOTRACK,
+        content=ft.Row(
+            [ft.Icon(ft.Icons.AUDIOTRACK, color=ft.Colors.WHITE, size=18), ft.Text("Μετατροπή σε MP3", color=ft.Colors.WHITE)],
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+        ),
         on_click=start_conversion,
-        style=ft.ButtonStyle(bgcolor=ft.Colors.GREEN_700, color=ft.Colors.WHITE)
+        style=ft.ButtonStyle(bgcolor=ft.Colors.GREEN_700),
     )
 
     video_btn = ft.Button(
-        "Μετατροπή σε MP4",
-        icon=ft.Icons.VIDEO_FILE,
+        content=ft.Row(
+            [ft.Icon(ft.Icons.VIDEO_FILE, color=ft.Colors.WHITE, size=18), ft.Text("Μετατροπή σε MP4", color=ft.Colors.WHITE)],
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+        ),
         on_click=start_video_conversion,
-        style=ft.ButtonStyle(bgcolor=ft.Colors.PURPLE_700, color=ft.Colors.WHITE)
+        style=ft.ButtonStyle(bgcolor=ft.Colors.PURPLE_700),
     )
 
     marquee_btn = ft.Button(
-        "Marquee Video",
-        icon=ft.Icons.SUBTITLES,
+        content=ft.Row(
+            [ft.Icon(ft.Icons.SUBTITLES, color=ft.Colors.WHITE, size=18), ft.Text("Marquee Video", color=ft.Colors.WHITE)],
+            alignment=ft.MainAxisAlignment.CENTER,
+            spacing=8,
+        ),
         on_click=start_marquee_conversion,
-        style=ft.ButtonStyle(bgcolor=ft.Colors.TEAL_700, color=ft.Colors.WHITE)
+        style=ft.ButtonStyle(bgcolor=ft.Colors.TEAL_700),
     )
 
     # ── Layout ────────────────────────────────────────────────────────────────
 
     header = ft.Row(
         [
-            ft.Icon(ft.Icons.AUDIOTRACK, size=40, color=ft.Colors.AMBER_400),
-            ft.Text("Spyken", size=32, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400),
-            ft.Text("by spyalekos  •  Έγγραφο σε MP3 & MP4", size=16, color=ft.Colors.GREY_300),
+            ft.Icon(ft.Icons.RECORD_VOICE_OVER, size=36, color=ft.Colors.AMBER_400),
+            ft.Text("Spyken", size=30, weight=ft.FontWeight.BOLD, color=ft.Colors.AMBER_400),
+            ft.Text("• Ψηφιακός Εκφωνητής", size=16, color=ft.Colors.GREY_300),
+            ft.IconButton(
+                icon=ft.Icons.SETTINGS,
+                icon_color=ft.Colors.AMBER_400,
+                tooltip="Ρυθμίσεις Φωνών",
+                on_click=open_settings,
+            ),
             ft.IconButton(
                 icon=ft.Icons.INFO_OUTLINE,
                 icon_color=ft.Colors.GREY_500,
@@ -2895,6 +3509,7 @@ def cli_main(raw_args: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    load_config()
     if len(sys.argv) > 1:
         # Close PyInstaller Splash screen immediately if running from command line
         if "_PYI_SPLASH_IPC" in os.environ:
